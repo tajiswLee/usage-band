@@ -5,6 +5,7 @@ import type { Snapshot, Tracker, Window } from '../types'
 
 const snapshot = atom({ plugin: 'usage-band', key: 'snapshot' } as const, null)
 const tracker = atom({ plugin: 'usage-band', key: 'tracker' } as const, null)
+const turnStart = atom({ plugin: 'usage-band', key: 'turnStart' } as const, null)
 
 /** 초기화 시각이 이만큼 넘게 바뀌면 새 5시간 창으로 본다 */
 const RESET_SHIFT_MS = 30 * 60 * 1000
@@ -47,13 +48,20 @@ export const track = (old: Tracker | null, five: Window): Tracker => {
   return { ...old, last: five.percent, resetsAt: five.resetsAt ?? old.resetsAt }
 }
 
-const sessionPercent = (t: Tracker): number =>
-  Math.round((t.banked + Math.max(0, t.last - t.base)) * 10) / 10
+const round1 = (value: number): number => Math.round(value * 10) / 10
+
+const sessionPercent = (t: Tracker): number => round1(t.banked + Math.max(0, t.last - t.base))
+
+/** 질문 하나의 사용량: 지금 세션 사용량에서 질문을 보낼 때의 값을 뺀다 */
+export const turnPercent = (start: number | null, session: number | undefined): number | undefined =>
+  start === null || session === undefined ? undefined : round1(Math.max(0, session - start))
 
 const levelColor = (percent: number): string =>
   percent >= 95 ? 'error' : percent >= 80 ? 'warning' : 'suggestion'
 
 const formatPercent = (percent: number): string => `${Math.round(percent)}%`
+
+const formatFine = (percent: number): string => `${percent.toFixed(1)}%`
 
 const formatLeft = (resetsAt: string | undefined, now: number): string | undefined => {
   if (!resetsAt) {
@@ -83,7 +91,7 @@ const textBar = (percent: number): string => {
   return '█'.repeat(filled) + '░'.repeat(10 - filled)
 }
 
-type Meter = { label: string; percent: number; color: string; left?: string }
+type Meter = { label: string; percent: number; color: string; left?: string; text?: string }
 
 /** 새 한도 값으로 세션 기록과 띠의 값을 갱신한다 */
 async function refresh($: EngineInterface, limits: SessionRateLimit[]): Promise<void> {
@@ -97,7 +105,8 @@ async function refresh($: EngineInterface, limits: SessionRateLimit[]): Promise<
     session = latest ? sessionPercent(latest) : undefined
   }
 
-  const snap: Snapshot = { five, week, session }
+  const turn = turnPercent(await read($, turnStart), session)
+  const snap: Snapshot = { five, week, session, turn }
   await update($, snapshot, () => snap)
 }
 
@@ -113,8 +122,19 @@ export const register: Register = on => {
     return result
   })
 
+  on('prompt.submit', async ($, e, next) => {
+    if (!e.command && !e.isMeta) {
+      const t = await read($, tracker)
+      const start = t ? sessionPercent(t) : null
+      await update($, turnStart, () => start)
+      await update($, snapshot, old => (old ? { ...old, turn: start === null ? undefined : 0 } : old))
+    }
+
+    return next(e)
+  })
+
   on('session.measure', async ($, e, next) => {
-    if (e.changed.includes('rateLimits')) {
+    if (e.rateLimits.length > 0 || e.changed.includes('rateLimits')) {
       await refresh($, e.rateLimits)
     }
 
@@ -161,6 +181,12 @@ export const register: Register = on => {
 
     if (snap.session !== undefined) {
       meters.push({ label: '이번 세션', percent: snap.session, color: 'inactive' })
+      meters.push({
+        label: '이번 대화',
+        percent: snap.turn ?? 0,
+        color: 'inactive',
+        text: snap.turn === undefined ? '–' : formatFine(snap.turn),
+      })
     }
 
     if (e.surface === 'terminal') {
@@ -172,7 +198,7 @@ export const register: Register = on => {
               <Text color={m.color}>{textBar(m.percent)}</Text>
               <Text color={m.color === 'inactive' ? undefined : m.color} bold>
                 {' '}
-                {formatPercent(m.percent)}
+                {m.text ?? formatPercent(m.percent)}
               </Text>
               {showLeft && m.left ? <Text dimColor> ({m.left})</Text> : null}
             </Text>
@@ -196,7 +222,7 @@ export const register: Register = on => {
               />
             </Box>
             <Text color={m.color === 'inactive' ? undefined : m.color} bold>
-              {formatPercent(m.percent)}
+              {m.text ?? formatPercent(m.percent)}
             </Text>
             {showLeft && m.left ? (
               <Text dimColor wrap="truncate-end">
